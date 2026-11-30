@@ -9,6 +9,7 @@ import (
 	"fmt"
 	"io"
 	"maps"
+	"mime"
 	"mime/multipart"
 	"net"
 	"net/http"
@@ -663,7 +664,8 @@ func (client *HttpClient) Do(ctx context.Context, method string, url string, req
 	return client.do(ctx, method, url, requestOption, body, "")
 }
 
-// do applies an optional helper-specific content type only to the current request.
+// do uses the helper content type as a fallback without changing shared options.
+// Multipart helpers preserve explicit parameters but use the generated body's boundary.
 func (client *HttpClient) do(ctx context.Context, method string, url string, requestOption *RequestOption, body io.Reader, contentType string) (*Response, error) {
 	client.lazyInitTransport()
 
@@ -682,7 +684,27 @@ func (client *HttpClient) do(ctx context.Context, method string, url string, req
 	}
 
 	if contentType != "" {
-		headerMap["content-type"] = contentType
+		configuredContentType, ok := headerMap["content-type"]
+		if !ok {
+			headerMap["content-type"] = contentType
+		} else if strings.HasPrefix(contentType, ContentTypeMultiPart+";") {
+			mediaType, paramMap, err := mime.ParseMediaType(configuredContentType)
+			if err != nil {
+				return nil, fmt.Errorf("thttp: parse multipart content type: %w", err)
+			}
+			if mediaType != ContentTypeMultiPart {
+				return nil, errors.New("thttp: multipart content type must be multipart/form-data")
+			}
+
+			_, generatedParamMap, err := mime.ParseMediaType(contentType)
+			if err != nil {
+				return nil, fmt.Errorf("thttp: parse generated multipart content type: %w", err)
+			}
+
+			// The body is already encoded, so its boundary must take precedence.
+			paramMap["boundary"] = generatedParamMap["boundary"]
+			headerMap["content-type"] = mime.FormatMediaType(mediaType, paramMap)
+		}
 	}
 
 	transport, err := wrapTransport(snapshot.transport, optionMap)
@@ -807,7 +829,7 @@ func (client *HttpClient) send(ctx context.Context, method string, url string, r
 	return client.Do(ctx, method, url, requestOption, body)
 }
 
-// sendJson serializes params to JSON when needed and sets Content-Type to [ContentTypeApplicationJson].
+// sendJson serializes params to JSON when needed and defaults Content-Type to [ContentTypeApplicationJson].
 func (client *HttpClient) sendJson(ctx context.Context, method string, url string, requestOption *RequestOption, params any) (*Response, error) {
 	var body io.Reader
 
@@ -873,11 +895,13 @@ func (client *HttpClient) Post(ctx context.Context, url string, requestOption *R
 }
 
 // PostJson sends an HTTP POST with a JSON-encoded body (structs and maps are marshaled with [encoding/json.Marshal]).
+// An explicit Content-Type overrides the application/json fallback, including its parameters.
 func (client *HttpClient) PostJson(ctx context.Context, url string, requestOption *RequestOption, params any) (*Response, error) {
 	return client.sendJson(ctx, http.MethodPost, url, requestOption, params)
 }
 
 // PostMultipart sends multipart/form-data. Field names prefixed with '@' are treated as file paths for upload.
+// An explicit Content-Type must be multipart/form-data; parameters are preserved except for the generated boundary.
 func (client *HttpClient) PostMultipart(ctx context.Context, url string, requestOption *RequestOption, params neturl.Values) (*Response, error) {
 	body := &bytes.Buffer{}
 	writer := multipart.NewWriter(body)
@@ -899,6 +923,7 @@ type FormData struct {
 }
 
 // PostMultipartEx sends multipart form data using an explicit slice of [FormData].
+// Content-Type follows the same rules as [HttpClient.PostMultipart].
 func (client *HttpClient) PostMultipartEx(ctx context.Context, url string, requestOption *RequestOption, params []*FormData) (*Response, error) {
 	body := &bytes.Buffer{}
 	writer := multipart.NewWriter(body)
@@ -940,6 +965,7 @@ func (client *HttpClient) Put(ctx context.Context, url string, requestOption *Re
 }
 
 // PutJson sends an HTTP PUT with a JSON-encoded body.
+// Content-Type follows the same rules as [HttpClient.PostJson].
 func (client *HttpClient) PutJson(ctx context.Context, url string, requestOption *RequestOption, params any) (*Response, error) {
 	return client.sendJson(ctx, http.MethodPut, url, requestOption, params)
 }
@@ -950,6 +976,7 @@ func (client *HttpClient) Patch(ctx context.Context, url string, requestOption *
 }
 
 // PatchJson sends an HTTP PATCH with a JSON-encoded body.
+// Content-Type follows the same rules as [HttpClient.PostJson].
 func (client *HttpClient) PatchJson(ctx context.Context, url string, requestOption *RequestOption, params any) (*Response, error) {
 	return client.sendJson(ctx, http.MethodPatch, url, requestOption, params)
 }

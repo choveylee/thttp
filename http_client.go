@@ -125,11 +125,6 @@ type ResponseHookFunc = func(*http.Response, error)
 // prepareRequest builds an HTTP request and preserves net/http's built-in
 // GetBody support for byte and string readers.
 func prepareRequest(ctx context.Context, method string, rawURL string, headerMap map[string]string, body io.Reader) (*http.Request, error) {
-	value := reflect.ValueOf(body)
-	if value.Kind() == reflect.Pointer && value.IsNil() {
-		return nil, errors.New("thttp: request body reader must not be nil")
-	}
-
 	request, err := http.NewRequestWithContext(ctx, method, rawURL, body)
 	if err != nil {
 		return nil, err
@@ -659,6 +654,8 @@ func (client *HttpClient) mergeHeadersLocked(headerMap map[string]string) {
 }
 
 // Do executes a request using a snapshot of client defaults and request options.
+// It takes ownership of a closable body even when request preparation fails.
+// The caller owns the returned response body.
 // With retries enabled, body replay requires [http.Request.GetBody].
 func (client *HttpClient) Do(ctx context.Context, method string, url string, requestOption *RequestOption, body io.Reader) (*Response, error) {
 	return client.do(ctx, method, url, requestOption, body, "")
@@ -667,6 +664,19 @@ func (client *HttpClient) Do(ctx context.Context, method string, url string, req
 // do uses the helper content type as a fallback without changing shared options.
 // Multipart helpers preserve explicit parameters but use the generated body's boundary.
 func (client *HttpClient) do(ctx context.Context, method string, url string, requestOption *RequestOption, body io.Reader, contentType string) (*Response, error) {
+	value := reflect.ValueOf(body)
+	if value.Kind() == reflect.Pointer && value.IsNil() {
+		return nil, errors.New("thttp: request body reader must not be nil")
+	}
+
+	// Before dispatch, net/http cannot close the body on setup errors.
+	closer, _ := body.(io.Closer)
+	defer func() {
+		if closer != nil {
+			_ = closer.Close()
+		}
+	}()
+
 	client.lazyInitTransport()
 
 	snapshot := client.newClientSnapshot()
@@ -763,14 +773,11 @@ func (client *HttpClient) do(ctx context.Context, method string, url string, req
 	if requestHook != nil {
 		requestHook(httpClient, request)
 	}
+	closer = request.Body
 
 	if len(cookies) > 0 && request.URL != nil {
 		jar, err := newRequestCookieJar(httpClient.Jar, request, cookies)
 		if err != nil {
-			if request.Body != nil {
-				_ = request.Body.Close()
-			}
-
 			return nil, err
 		}
 
@@ -783,7 +790,8 @@ func (client *HttpClient) do(ctx context.Context, method string, url string, req
 		event.Msg("thttp outbound request metadata")
 	}
 
-	response, err := httpClient.Do(request)
+	closer = nil                            // net/http now owns the request body, including on error.
+	response, err := httpClient.Do(request) //nolint:bodyclose // Response embeds the result and transfers the body to the caller.
 	if err != nil || (response != nil && response.StatusCode >= http.StatusBadRequest) {
 		event := withRequestDetails(tlog.W(request.Context()), request, err)
 		if response != nil {

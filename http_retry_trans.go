@@ -159,7 +159,7 @@ func (transport *retryTransport) RoundTrip(request *http.Request) (*http.Respons
 		select {
 		case <-ctx.Done():
 			timer.Stop()
-		case <-request.Cancel:
+		case <-request.Cancel: //nolint:staticcheck // Honor legacy cancellation installed by request hooks during backoff.
 			timer.Stop()
 			if err := ctx.Err(); err != nil {
 				return nil, err
